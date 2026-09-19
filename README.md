@@ -62,3 +62,36 @@ Options:
                                   [default: False]
   --help                          Show this message and exit.
 ```
+
+## MangaPlus integration API
+
+Pass a token file explicitly when embedding `mloader`; its contents are sent as
+the MangaPlus session token and are never logged. Keep the token file outside
+version control (the default `token.txt` is ignored).
+
+```python
+from functools import partial
+from mloader.exporter import CBZExporter
+from mloader.loader import MangaLoader
+
+loader = MangaLoader(
+    partial(CBZExporter, destination="downloads"),
+    token_file="/secure/path/mangaplus-token.txt",
+)
+chapters = loader.list_chapters(100020)
+# Or: from mloader import list_chapters; list_chapters(100020, token_file="/secure/path/mangaplus-token.txt")
+# Each item includes chapter_id, name (including special names), title_id,
+# language, and viewer_url.
+results = loader.download(title_ids=[100020], min_chapter=0, max_chapter=9999)
+# Each result has title_id, chapter_id, output_path, and error.
+```
+
+For automation, list available chapters without log output:
+
+```bash
+mloader --token-file /secure/path/mangaplus-token.txt --list-chapters --title 100020
+```
+
+The command prints one JSON array to standard output. Download failures exit
+nonzero and do not print `SUCCESS`. CBZ downloads are written to `.cbz.part`,
+verified, and atomically renamed only after completion.

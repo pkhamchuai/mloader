@@ -2,7 +2,7 @@ import logging
 from collections import namedtuple
 from functools import lru_cache
 from itertools import chain, count
-from typing import Union, Dict, Set, Collection, Optional, Callable
+from typing import Union, Dict, Set, Collection, Optional, Callable, List
 
 import click
 from requests import Session
@@ -29,13 +29,16 @@ class MangaLoader:
         exporter: Callable[[Title, Chapter, Optional[Chapter]], ExporterBase],
         quality: str = "super_high",
         split: bool = False,
+        token_file: Optional[str] = "token.txt",
     ):
         self.exporter = exporter
         self.quality = quality
         self.split = split
         self._api_url = "https://jumpg-webapi.tokyo-cdn.com"
         self.session = Session()
-        with open("token.txt", "r", encoding="utf-8") as f:
+        if token_file is None:
+            raise ValueError("token_file is required")
+        with open(token_file, "r", encoding="utf-8") as f:
             current_token = f.read().strip()
         self.session.headers.update(
             {
@@ -141,6 +144,45 @@ class MangaLoader:
         )
         return Response.FromString(resp.content).success.title_detail_view
 
+    def list_chapters(self, title_id: Union[str, int]) -> List[dict]:
+        """Return currently available chapters for a title.
+
+        Chapter names are returned exactly as MangaPlus supplies them, so
+        special labels such as ``Extra`` are not coerced into numbers.
+        """
+        details = self._get_title_details(title_id)
+        title = details.title
+        seen = set()
+        chapters = []
+        if details.chapter_list_group:
+            available = (
+                chapter
+                for group in details.chapter_list_group
+                for chapter in chain(
+                    group.first_chapter_list, group.last_chapter_list
+                )
+            )
+        else:
+            available = chain(
+                details.first_chapter_list, details.last_chapter_list
+            )
+        for chapter in available:
+            if chapter.chapter_id in seen:
+                continue
+            seen.add(chapter.chapter_id)
+            chapters.append({
+                "chapter_id": chapter.chapter_id,
+                "name": chapter.name,
+                "sub_title": chapter.sub_title,
+                "title_id": chapter.title_id or title.title_id,
+                "language": title.language,
+                "viewer_url": (
+                    "https://mangaplus.shueisha.co.jp/viewer/"
+                    f"{chapter.chapter_id}"
+                ),
+            })
+        return chapters
+
     def _normalize_ids(
         self,
         title_ids: Collection[int],
@@ -200,7 +242,8 @@ class MangaLoader:
 
         return mangas
 
-    def _download(self, manga_list: MangaList):
+    def _download(self, manga_list: MangaList) -> List[dict]:
+        results = []
         manga_num = len(manga_list)
         for title_index, (title_id, chapters) in enumerate(
             manga_list.items(), 1
@@ -213,39 +256,62 @@ class MangaLoader:
 
             chapter_num = len(chapters)
             for chapter_index, chapter_id in enumerate(sorted(chapters), 1):
-                viewer = self._load_pages(chapter_id)
-                chapter = viewer.pages[-1].last_page.current_chapter
-                next_chapter = viewer.pages[-1].last_page.next_chapter
-                next_chapter = (
-                    next_chapter if next_chapter.chapter_id != 0 else None
-                )
-                chapter_name = viewer.chapter_name
-                log.info(
-                    f"    {chapter_index}/{chapter_num}) "
-                    f"Chapter {chapter_name}: {chapter.sub_title}"
-                )
-                exporter = self.exporter(
-                    title=title, chapter=chapter, next_chapter=next_chapter
-                )
-                pages = [
-                    p.manga_page for p in viewer.pages if p.manga_page.image_url
-                ]
-
-                with click.progressbar(
-                    pages, label=chapter_name, show_pos=True
-                ) as pbar:
-                    page_counter = count()
-                    for page_index, page in zip(page_counter, pbar):
-                        if PageType(page.type) == PageType.double:
-                            page_index = range(page_index, next(page_counter))
-                        if not exporter.skip_image(page_index):
-                            # Todo use asyncio + async requests 3
-                            image_blob = self._decrypt_image(
-                                page.image_url, page.encryption_key
-                            )
-                            exporter.add_image(image_blob, page_index)
-
-                exporter.close()
+                exporter = None
+                try:
+                    viewer = self._load_pages(chapter_id)
+                    chapter = viewer.pages[-1].last_page.current_chapter
+                    next_chapter = viewer.pages[-1].last_page.next_chapter
+                    next_chapter = (
+                        next_chapter if next_chapter.chapter_id != 0 else None
+                    )
+                    chapter_name = viewer.chapter_name
+                    log.info(
+                        f"    {chapter_index}/{chapter_num}) "
+                        f"Chapter {chapter_name}: {chapter.sub_title}"
+                    )
+                    exporter = self.exporter(
+                        title=title, chapter=chapter, next_chapter=next_chapter
+                    )
+                    pages = [
+                        p.manga_page for p in viewer.pages
+                        if p.manga_page.image_url
+                    ]
+                    if hasattr(exporter, "ensure_expected_images"):
+                        exporter.ensure_expected_images(len(pages))
+                    with click.progressbar(
+                        pages, label=chapter_name, show_pos=True
+                    ) as pbar:
+                        page_counter = count()
+                        for page_index, page in zip(page_counter, pbar):
+                            if PageType(page.type) == PageType.double:
+                                page_index = range(page_index, next(page_counter))
+                            if not exporter.skip_image(page_index):
+                                image_blob = self._decrypt_image(
+                                    page.image_url, page.encryption_key
+                                )
+                                exporter.add_image(image_blob, page_index)
+                    exporter.close()
+                    results.append({
+                        "title_id": title_id,
+                        "chapter_id": chapter_id,
+                        "output_path": str(exporter.path),
+                        "error": None,
+                    })
+                except Exception as exc:
+                    if exporter is not None and hasattr(exporter, "abort"):
+                        try:
+                            exporter.abort()
+                        except Exception:
+                            log.exception("Failed to clean up chapter download")
+                    results.append({
+                        "title_id": title_id,
+                        "chapter_id": chapter_id,
+                        "output_path": (
+                            str(exporter.path) if exporter is not None else None
+                        ),
+                        "error": str(exc),
+                    })
+        return results
 
     def download(
         self,
@@ -259,4 +325,21 @@ class MangaLoader:
         manga_list = self._normalize_ids(
             title_ids, chapter_ids, min_chapter, max_chapter, last_chapter
         )
-        self._download(manga_list)
+        return self._download(manga_list)
+
+
+def list_chapters(
+    title_id: Union[str, int],
+    token_file: str = "token.txt",
+    quality: str = "super_high",
+    split: bool = False,
+) -> List[dict]:
+    """List available MangaPlus chapters without constructing a downloader.
+
+    ``token_file`` is explicit so callers can keep credentials outside their
+    current directory and source tree.
+    """
+    loader = MangaLoader(
+        lambda **kwargs: None, quality=quality, split=split, token_file=token_file
+    )
+    return loader.list_chapters(title_id)

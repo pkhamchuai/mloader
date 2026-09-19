@@ -1,3 +1,4 @@
+import os
 import zipfile
 from abc import ABCMeta, abstractmethod
 from itertools import chain
@@ -141,11 +142,40 @@ class CBZExporter(ExporterBase):
         self.path = Path(self.destination, self.title_name)
         self.path.mkdir(parents=True, exist_ok=True)
         self.path = self.path.joinpath(self.chapter_name).with_suffix(".cbz")
-        self.skip_all_images = self.path.exists()
+        self.temporary_path = self.path.with_suffix(self.path.suffix + ".part")
+        self.expected_image_count = None
+        # An archive left by an interrupted process is not complete. Only a
+        # readable zip with no corrupt entries may be reused.
+        self.skip_all_images = self._is_complete_archive(self.path)
         if not self.skip_all_images:
             self.archive = zipfile.ZipFile(
-                self.path, mode="w", compression=compression
+                self.temporary_path, mode="w", compression=compression
             )
+
+    @staticmethod
+    def _is_complete_archive(path: Path) -> bool:
+        """Return whether *path* is a readable, uncorrupted CBZ archive."""
+        if not path.is_file() or not zipfile.is_zipfile(path):
+            return False
+        try:
+            with zipfile.ZipFile(path) as archive:
+                return archive.testzip() is None
+        except (OSError, zipfile.BadZipFile):
+            return False
+
+    def ensure_expected_images(self, count: int):
+        """Ensure an existing archive contains every expected manga page."""
+        self.expected_image_count = count
+        if not self.skip_all_images:
+            return
+        with zipfile.ZipFile(self.path) as archive:
+            image_count = sum(not info.is_dir() for info in archive.infolist())
+        if image_count == count:
+            return
+        self.skip_all_images = False
+        self.archive = zipfile.ZipFile(
+            self.temporary_path, mode="w", compression=zipfile.ZIP_DEFLATED
+        )
 
     def add_image(self, image_data: bytes, index: Union[int, range]):
         if self.skip_all_images:
@@ -160,3 +190,23 @@ class CBZExporter(ExporterBase):
         if self.skip_all_images:
             return
         self.archive.close()
+        if not self._is_complete_archive(self.temporary_path):
+            raise RuntimeError("CBZ archive verification failed")
+        if self.expected_image_count is not None:
+            with zipfile.ZipFile(self.temporary_path) as archive:
+                image_count = sum(
+                    not info.is_dir() for info in archive.infolist()
+                )
+            if image_count != self.expected_image_count:
+                raise RuntimeError("CBZ archive has missing pages")
+        os.replace(self.temporary_path, self.path)
+
+    def abort(self):
+        """Close and discard an incomplete archive after a failed download."""
+        if self.skip_all_images:
+            return
+        self.archive.close()
+        try:
+            self.temporary_path.unlink()
+        except FileNotFoundError:
+            pass

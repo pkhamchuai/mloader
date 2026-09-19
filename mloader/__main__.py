@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import sys
@@ -179,6 +180,20 @@ Examples:
     help="Include chapter titles in filenames",
 )
 @click.option(
+    "--token-file",
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    default="token.txt",
+    show_default=True,
+    help="Path to the MangaPlus session token file",
+    envvar="MLOADER_TOKEN_FILE",
+)
+@click.option(
+    "--list-chapters",
+    is_flag=True,
+    default=False,
+    help="Print available chapters for --title as JSON",
+)
+@click.option(
     "--chapter-subdir",
     is_flag=True,
     default=False,
@@ -198,9 +213,25 @@ def main(
     last: bool,
     chapter_title: bool,
     chapter_subdir: bool,
+    token_file: str,
+    list_chapters: bool,
     chapters: Optional[Set[int]] = None,
     titles: Optional[Set[int]] = None,
 ):
+    if list_chapters:
+        if chapters or not titles or len(titles) != 1:
+            raise click.UsageError(
+                "--list-chapters requires exactly one --title and no chapters"
+            )
+        # Do not emit the banner or logging: stdout is a JSON-only contract.
+        try:
+            loader = MangaLoader(RawExporter, quality, split, token_file)
+            click.echo(json.dumps(loader.list_chapters(next(iter(titles)))))
+        except Exception as exc:
+            click.echo(str(exc), err=True)
+            ctx.exit(1)
+        return
+
     click.echo(click.style(about.__doc__, fg="blue"))
     if not any((chapters, titles)):
         click.echo(ctx.get_help())
@@ -216,9 +247,9 @@ def main(
         add_chapter_subdir=chapter_subdir,
     )
 
-    loader = MangaLoader(exporter, quality, split)
     try:
-        loader.download(
+        loader = MangaLoader(exporter, quality, split, token_file)
+        results = loader.download(
             title_ids=titles,
             chapter_ids=chapters,
             min_chapter=begin,
@@ -227,6 +258,14 @@ def main(
         )
     except Exception:
         log.exception("Failed to download manga")
+        ctx.exit(1)
+    failures = [result for result in results if result["error"]]
+    if failures:
+        for result in failures:
+            log.error(
+                "Failed chapter %(chapter_id)s: %(error)s", result
+            )
+        ctx.exit(1)
     log.info("SUCCESS")
 
 
