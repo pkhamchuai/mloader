@@ -1,4 +1,5 @@
 import logging
+import uuid
 from collections import namedtuple
 from functools import lru_cache
 from itertools import chain, count
@@ -29,17 +30,20 @@ class MangaLoader:
         exporter: Callable[[Title, Chapter, Optional[Chapter]], ExporterBase],
         quality: str = "super_high",
         split: bool = False,
-        token_file: Optional[str] = "token.txt",
+        token_file: Optional[str] = None,
     ):
         self.exporter = exporter
         self.quality = quality
         self.split = split
         self._api_url = "https://jumpg-webapi.tokyo-cdn.com"
         self.session = Session()
-        if token_file is None:
-            raise ValueError("token_file is required")
-        with open(token_file, "r", encoding="utf-8") as f:
-            current_token = f.read().strip()
+        # MangaPlus only checks that a Session-Token header is present; any
+        # random UUID is accepted. A token file can still override it.
+        if token_file:
+            with open(token_file, "r", encoding="utf-8") as f:
+                current_token = f.read().strip()
+        else:
+            current_token = str(uuid.uuid1())
         self.session.headers.update(
             {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; "
@@ -330,14 +334,13 @@ class MangaLoader:
 
 def list_chapters(
     title_id: Union[str, int],
-    token_file: str = "token.txt",
+    token_file: Optional[str] = None,
     quality: str = "super_high",
     split: bool = False,
 ) -> List[dict]:
     """List available MangaPlus chapters without constructing a downloader.
 
-    ``token_file`` is explicit so callers can keep credentials outside their
-    current directory and source tree.
+    ``token_file`` is optional; without it a random session token is used.
     """
     loader = MangaLoader(
         lambda **kwargs: None, quality=quality, split=split, token_file=token_file

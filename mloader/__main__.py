@@ -182,9 +182,9 @@ Examples:
 @click.option(
     "--token-file",
     type=click.Path(exists=True, dir_okay=False, readable=True),
-    default="token.txt",
-    show_default=True,
-    help="Path to the MangaPlus session token file",
+    default=None,
+    help="Optional MangaPlus session token file "
+    "(default: generate a random token)",
     envvar="MLOADER_TOKEN_FILE",
 )
 @click.option(
@@ -213,7 +213,7 @@ def main(
     last: bool,
     chapter_title: bool,
     chapter_subdir: bool,
-    token_file: str,
+    token_file: Optional[str],
     list_chapters: bool,
     chapters: Optional[Set[int]] = None,
     titles: Optional[Set[int]] = None,
